@@ -229,8 +229,15 @@ int LibRaw::copy_mem_image(void *scan0, int stride, int bgr)
   cstep = flip_index(0, 1) - soff;
   rstep = flip_index(1, 0) - flip_index(0, S.width);
 
-  for (row = 0; row < S.height; row++, soff += rstep)
+  /* Each row's first source offset is soff + row * (width * cstep + rstep), as the serial
+     loop accumulates it, so rows can be copied in parallel. */
+  const int soff0 = soff, rowstep = S.width * cstep + rstep;
+#if defined(LIBRAW_USE_OPENMP)
+#pragma omp parallel for schedule(static) private(c, col, soff, ppm, ppm2)
+#endif
+  for (row = 0; row < S.height; row++)
   {
+    soff = soff0 + row * rowstep;
     uchar *bufp = ((uchar *)scan0) + size_t(row) * size_t(stride);
     ppm2 = (ushort *)(ppm = bufp);
     // keep trivial decisions in the outer loop for speed
