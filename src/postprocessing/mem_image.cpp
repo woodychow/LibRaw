@@ -221,25 +221,24 @@ int LibRaw::copy_mem_image(void *scan0, int stride, int bgr)
 
   if (S.flip & 4)
     SWAP(S.height, S.width);
-  uchar *ppm;
-  ushort *ppm2;
-  int c, row, col, soff, rstep, cstep;
+  int soff0 = flip_index(0, 0);
+  int cstep = flip_index(0, 1) - soff0;
+  int rstep = flip_index(1, 0) - flip_index(0, S.width);
+  /* The serial loop's offset at the start of row r is soff0 + r * (width * cstep + rstep),
+     so each row is computed from its own offset and rows can be copied in parallel. */
+  int rowstep = S.width * cstep + rstep;
+  int nrows = S.height;
 
-  soff = flip_index(0, 0);
-  cstep = flip_index(0, 1) - soff;
-  rstep = flip_index(1, 0) - flip_index(0, S.width);
-
-  /* Each row's first source offset is soff + row * (width * cstep + rstep), as the serial
-     loop accumulates it, so rows can be copied in parallel. */
-  const int soff0 = soff, rowstep = S.width * cstep + rstep;
 #if defined(LIBRAW_USE_OPENMP)
-#pragma omp parallel for schedule(static) private(c, col, soff, ppm, ppm2)
+#pragma omp parallel for schedule(static)
 #endif
-  for (row = 0; row < S.height; row++)
+  for (int row = 0; row < nrows; row++)
   {
-    soff = soff0 + row * rowstep;
+    int c, col;
+    int soff = soff0 + row * rowstep;
     uchar *bufp = ((uchar *)scan0) + size_t(row) * size_t(stride);
-    ppm2 = (ushort *)(ppm = bufp);
+    uchar *ppm = bufp;
+    ushort *ppm2 = (ushort *)bufp;
     // keep trivial decisions in the outer loop for speed
     if (bgr)
     {
@@ -267,8 +266,6 @@ int LibRaw::copy_mem_image(void *scan0, int stride, int bgr)
           FORRGB *ppm2++ = imgdata.color.curve[imgdata.image[soff][c]];
       }
     }
-
-    //            bufp += stride;           // go to the next line
   }
 
   S.iheight = s_iheight;

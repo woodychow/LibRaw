@@ -83,49 +83,80 @@ void LibRaw::convert_to_rgb_loop(float out_cam[3][4])
   ushort *img;
   memset(libraw_internal_data.output_data.histogram, 0,
          sizeof(int) * LIBRAW_HISTOGRAM_SIZE * 4);
-  if (libraw_internal_data.internal_output_params.raw_color)
-  {
 #if defined(LIBRAW_USE_OPENMP)
-    /* Each thread counts its own rows, then the counts are added: integer sums, so the
-       histogram is the same as the serial loop's. */
-    const int ncolors = imgdata.idata.colors, nrows = S.height, ncols = S.width;
-    int(*hist)[LIBRAW_HISTOGRAM_SIZE] = libraw_internal_data.output_data.histogram;
-    ushort(*pix)[4] = imgdata.image;
-#pragma omp parallel default(none) shared(hist, pix) firstprivate(ncolors, nrows, ncols)
+  /* Rows in parallel: each pixel is converted on its own, and each thread counts its
+     rows into its own histogram, summed afterwards (integer sums, so the histogram is
+     the same). The buffers are allocated before the parallel region; if that fails,
+     the serial loops below run instead. */
+  {
+    int nthreads = omp_get_max_threads();
+    int ncolors = imgdata.idata.colors;
+    int raw = libraw_internal_data.internal_output_params.raw_color;
+    int nch = raw ? ncolors : (ncolors == 3 ? 3 : (ncolors == 4 ? 4 : 0));
+    int(*locals)[4][LIBRAW_HISTOGRAM_SIZE] = NULL;
+    if (nthreads > 1 && nch > 0 && nch <= 4)
+      locals = (int(*)[4][LIBRAW_HISTOGRAM_SIZE])::calloc((size_t)nthreads * 4 * LIBRAW_HISTOGRAM_SIZE, sizeof(int));
+    if (locals)
     {
-      int(*local)[LIBRAW_HISTOGRAM_SIZE] = (int(*)[LIBRAW_HISTOGRAM_SIZE])::calloc(4 * LIBRAW_HISTOGRAM_SIZE, sizeof(int));
-      if (local)
+      int nrows = S.height, ncols = S.width;
+      ushort(*pix)[4] = imgdata.image;
+      float(*m)[4] = out_cam;
+#pragma omp parallel for schedule(static) num_threads(nthreads) default(none) shared(locals) firstprivate(nrows, ncols, ncolors, raw, pix, m)
+      for (int r = 0; r < nrows; r++)
       {
-#pragma omp for schedule(static)
-        for (int r = 0; r < nrows; r++)
+        int(*h)[LIBRAW_HISTOGRAM_SIZE] = locals[omp_get_thread_num()];
+        ushort *p = pix[(size_t)r * ncols];
+        float o[3];
+        if (raw)
         {
-          ushort *p = pix[(size_t)r * ncols];
           for (int k = 0; k < ncols; k++, p += 4)
             for (int ch = 0; ch < ncolors; ch++)
-              local[ch][p[ch] >> 3]++;
+              h[ch][p[ch] >> 3]++;
         }
-#pragma omp critical(libraw_histogram)
-        for (int ch = 0; ch < 4; ch++)
+        else if (ncolors == 3)
+        {
+          for (int k = 0; k < ncols; k++, p += 4)
+          {
+            o[0] = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2];
+            o[1] = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2];
+            o[2] = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2];
+            p[0] = CLIP((int)o[0]);
+            p[1] = CLIP((int)o[1]);
+            p[2] = CLIP((int)o[2]);
+            h[0][p[0] >> 3]++;
+            h[1][p[1] >> 3]++;
+            h[2][p[2] >> 3]++;
+          }
+        }
+        else
+        {
+          for (int k = 0; k < ncols; k++, p += 4)
+          {
+            o[0] = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3] * p[3];
+            o[1] = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3] * p[3];
+            o[2] = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3] * p[3];
+            p[0] = CLIP((int)o[0]);
+            p[1] = CLIP((int)o[1]);
+            p[2] = CLIP((int)o[2]);
+            h[0][p[0] >> 3]++;
+            h[1][p[1] >> 3]++;
+            h[2][p[2] >> 3]++;
+            h[3][p[3] >> 3]++;
+          }
+        }
+      }
+      int(*hist)[LIBRAW_HISTOGRAM_SIZE] = libraw_internal_data.output_data.histogram;
+      for (int t = 0; t < nthreads; t++)
+        for (int ch = 0; ch < nch; ch++)
           for (int v = 0; v < LIBRAW_HISTOGRAM_SIZE; v++)
-            hist[ch][v] += local[ch][v];
-        ::free(local);
-      }
+            hist[ch][v] += locals[t][ch][v];
+      ::free(locals);
+      return;
     }
-    /* A thread that could not allocate its counts skipped its rows; count them all again serially. */
-    {
-      long long counted = 0;
-      for (int v = 0; v < LIBRAW_HISTOGRAM_SIZE; v++)
-        counted += hist[0][v];
-      if (counted != (long long)nrows * ncols)
-      {
-        memset(hist, 0, sizeof(int) * LIBRAW_HISTOGRAM_SIZE * 4);
-        for (img = imgdata.image[0], row = 0; row < S.height; row++)
-          for (col = 0; col < S.width; col++, img += 4)
-            for (c = 0; c < imgdata.idata.colors; c++)
-              hist[c][img[c] >> 3]++;
-      }
-    }
-#else
+  }
+#endif
+  if (libraw_internal_data.internal_output_params.raw_color)
+  {
     for (img = imgdata.image[0], row = 0; row < S.height; row++)
     {
       for (col = 0; col < S.width; col++, img += 4)
@@ -136,7 +167,6 @@ void LibRaw::convert_to_rgb_loop(float out_cam[3][4])
         }
       }
     }
-#endif
   }
   else if (imgdata.idata.colors == 3)
   {
@@ -185,64 +215,67 @@ void LibRaw::convert_to_rgb_loop(float out_cam[3][4])
 
 void LibRaw::scale_colors_loop(float scale_mul[4])
 {
-  /* Each pixel is scaled on its own, so the rows can run in parallel. */
-  const unsigned size = S.iheight * S.iwidth;
+  /* Row by row (i = row * iwidth + col), so each row can run in parallel. */
+  int nrows = S.iheight, ncols = S.iwidth;
   ushort(*pix)[4] = imgdata.image;
-  const unsigned ncols = S.iwidth;
-  const unsigned *cbl = C.cblack;
-  const float sm[4] = {scale_mul[0], scale_mul[1], scale_mul[2], scale_mul[3]};
+  unsigned *cbl = C.cblack;
+  float *sm = scale_mul;
 
   if (C.cblack[4] && C.cblack[5])
   {
 #if defined(LIBRAW_USE_OPENMP)
-#pragma omp parallel for schedule(static) default(none) shared(pix, cbl) firstprivate(size, ncols, sm)
+#pragma omp parallel for schedule(static) default(none) firstprivate(nrows, ncols, pix, cbl, sm)
 #endif
-    for (int ii = 0; ii < (int)size; ii++)
+    for (int r = 0; r < nrows; r++)
     {
-      const unsigned i = (unsigned)ii;
-      for (unsigned c = 0; c < 4; c++)
-      {
-        int val;
-        if (!(val = pix[i][c])) continue;
-        val -= cbl[6 + i / ncols % cbl[4] * cbl[5] + i % ncols % cbl[5]];
-        val -= cbl[c];
-        val = int(val * sm[c]);
-        pix[i][c] = CLIP(val);
-      }
+      const unsigned *cbl_row = &cbl[6 + ((unsigned)r % cbl[4]) * cbl[5]];
+      ushort(*q)[4] = pix + (size_t)r * ncols;
+      for (int col = 0; col < ncols; col++)
+        for (unsigned c = 0; c < 4; c++)
+        {
+          int val;
+          if (!(val = q[col][c])) continue;
+          val -= cbl_row[(unsigned)col % cbl[5]];
+          val -= cbl[c];
+          val = int(val * sm[c]);
+          q[col][c] = CLIP(val);
+        }
     }
   }
   else if (C.cblack[0] || C.cblack[1] || C.cblack[2] || C.cblack[3])
   {
 #if defined(LIBRAW_USE_OPENMP)
-#pragma omp parallel for schedule(static) default(none) shared(pix, cbl) firstprivate(size, sm)
+#pragma omp parallel for schedule(static) default(none) firstprivate(nrows, ncols, pix, cbl, sm)
 #endif
-    for (int ii = 0; ii < (int)size; ii++)
+    for (int r = 0; r < nrows; r++)
     {
-      const unsigned i = (unsigned)ii;
-      for (unsigned c = 0; c < 4; c++)
-      {
-        int val = pix[i][c];
-        if (!val) continue;
-        val -= cbl[c];
-        val = int(val * sm[c]);
-        pix[i][c] = CLIP(val);
-      }
+      ushort(*q)[4] = pix + (size_t)r * ncols;
+      for (int col = 0; col < ncols; col++)
+        for (unsigned c = 0; c < 4; c++)
+        {
+          int val = q[col][c];
+          if (!val) continue;
+          val -= cbl[c];
+          val = int(val * sm[c]);
+          q[col][c] = CLIP(val);
+        }
     }
   }
   else // BL is zero
   {
 #if defined(LIBRAW_USE_OPENMP)
-#pragma omp parallel for schedule(static) default(none) shared(pix) firstprivate(size, sm)
+#pragma omp parallel for schedule(static) default(none) firstprivate(nrows, ncols, pix, sm)
 #endif
-    for (int ii = 0; ii < (int)size; ii++)
+    for (int r = 0; r < nrows; r++)
     {
-      const unsigned i = (unsigned)ii;
-      for (unsigned c = 0; c < 4; c++)
-      {
-        int val = pix[i][c];
-        val = int(val * sm[c]);
-        pix[i][c] = CLIP(val);
-      }
+      ushort(*q)[4] = pix + (size_t)r * ncols;
+      for (int col = 0; col < ncols; col++)
+        for (unsigned c = 0; c < 4; c++)
+        {
+          int val = q[col][c];
+          val = int(val * sm[c]);
+          q[col][c] = CLIP(val);
+        }
     }
   }
 }
